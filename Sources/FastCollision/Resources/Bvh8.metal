@@ -767,7 +767,14 @@ struct Bvh8Params {
     float queryRadiusSq;
     uint levelOffset[8];
     uint levelCount[8];
+    float sweepScale;     // 0.0f for exact s=1 (or step 0), (bvhStride - 1) for velocity-expanded swept bounds
+    uint saveAmortCache;  // 1 when bvhStride > 1 to populate 4-slot predicted candidate cache for odd-step rescore
+    uint _pad0;
+    uint _pad1;
 };
+
+constant float BVH_FP16_SCALE = 32.0f;
+constant float BVH_FP16_SCALE2 = BVH_FP16_SCALE * BVH_FP16_SCALE;
 
 inline void bvh8PackNodeP(device Bvh8Node& dst, threadgroup const packed_float3* lo, threadgroup const packed_float3* hi, uint base, thread float3& outLo, thread float3& outHi) {
     float3 lo0 = float3(lo[base + 0u]), hi0 = float3(hi[base + 0u]);
@@ -778,18 +785,20 @@ inline void bvh8PackNodeP(device Bvh8Node& dst, threadgroup const packed_float3*
     float3 lo5 = float3(lo[base + 5u]), hi5 = float3(hi[base + 5u]);
     float3 lo6 = float3(lo[base + 6u]), hi6 = float3(hi[base + 6u]);
     float3 lo7 = float3(lo[base + 7u]), hi7 = float3(hi[base + 7u]);
-    dst.minX0 = bvh4RoundDownHalf4(float4(lo0.x, lo1.x, lo2.x, lo3.x));
-    dst.minX1 = bvh4RoundDownHalf4(float4(lo4.x, lo5.x, lo6.x, lo7.x));
-    dst.minY0 = bvh4RoundDownHalf4(float4(lo0.y, lo1.y, lo2.y, lo3.y));
-    dst.minY1 = bvh4RoundDownHalf4(float4(lo4.y, lo5.y, lo6.y, lo7.y));
-    dst.minZ0 = bvh4RoundDownHalf4(float4(lo0.z, lo1.z, lo2.z, lo3.z));
-    dst.minZ1 = bvh4RoundDownHalf4(float4(lo4.z, lo5.z, lo6.z, lo7.z));
-    dst.maxX0 = bvh4RoundUpHalf4(float4(hi0.x, hi1.x, hi2.x, hi3.x));
-    dst.maxX1 = bvh4RoundUpHalf4(float4(hi4.x, hi5.x, hi6.x, hi7.x));
-    dst.maxY0 = bvh4RoundUpHalf4(float4(hi0.y, hi1.y, hi2.y, hi3.y));
-    dst.maxY1 = bvh4RoundUpHalf4(float4(hi4.y, hi5.y, hi6.y, hi7.y));
-    dst.maxZ0 = bvh4RoundUpHalf4(float4(hi0.z, hi1.z, hi2.z, hi3.z));
-    dst.maxZ1 = bvh4RoundUpHalf4(float4(hi4.z, hi5.z, hi6.z, hi7.z));
+    // Pre-scale bounds by 32x into normal FP16 range so small query radii (e.g. 5mm -> d2*1024 = 0.0256)
+    // stay >400x above FP16 subnormal (6.1e-5) with zero extra multiplies inside the traversal loop.
+    dst.minX0 = bvh4RoundDownHalf4(float4(lo0.x, lo1.x, lo2.x, lo3.x) * BVH_FP16_SCALE);
+    dst.minX1 = bvh4RoundDownHalf4(float4(lo4.x, lo5.x, lo6.x, lo7.x) * BVH_FP16_SCALE);
+    dst.minY0 = bvh4RoundDownHalf4(float4(lo0.y, lo1.y, lo2.y, lo3.y) * BVH_FP16_SCALE);
+    dst.minY1 = bvh4RoundDownHalf4(float4(lo4.y, lo5.y, lo6.y, lo7.y) * BVH_FP16_SCALE);
+    dst.minZ0 = bvh4RoundDownHalf4(float4(lo0.z, lo1.z, lo2.z, lo3.z) * BVH_FP16_SCALE);
+    dst.minZ1 = bvh4RoundDownHalf4(float4(lo4.z, lo5.z, lo6.z, lo7.z) * BVH_FP16_SCALE);
+    dst.maxX0 = bvh4RoundUpHalf4(float4(hi0.x, hi1.x, hi2.x, hi3.x) * BVH_FP16_SCALE);
+    dst.maxX1 = bvh4RoundUpHalf4(float4(hi4.x, hi5.x, hi6.x, hi7.x) * BVH_FP16_SCALE);
+    dst.maxY0 = bvh4RoundUpHalf4(float4(hi0.y, hi1.y, hi2.y, hi3.y) * BVH_FP16_SCALE);
+    dst.maxY1 = bvh4RoundUpHalf4(float4(hi4.y, hi5.y, hi6.y, hi7.y) * BVH_FP16_SCALE);
+    dst.maxZ0 = bvh4RoundUpHalf4(float4(hi0.z, hi1.z, hi2.z, hi3.z) * BVH_FP16_SCALE);
+    dst.maxZ1 = bvh4RoundUpHalf4(float4(hi4.z, hi5.z, hi6.z, hi7.z) * BVH_FP16_SCALE);
     float3 aLo = min(min(lo0, lo1), min(lo2, lo3));
     float3 bLo = min(min(lo4, lo5), min(lo6, lo7));
     float3 aHi = max(max(hi0, hi1), max(hi2, hi3));
@@ -798,7 +807,7 @@ inline void bvh8PackNodeP(device Bvh8Node& dst, threadgroup const packed_float3*
     outHi = max(aHi, bHi);
 }
 
-// 512 threads/tg: builds L0 (64 nodes) + L1 (8 nodes) + L2 (1 node) + packs pos4 in 1 single dispatch!
+// 512 threads/tg: builds L0 (64 nodes) + L1 (8 nodes) + L2 (1 node) + packs pos4(xyz, compId) & predPos4 in 1 pass!
 kernel void bvh8_refit_both_bottom(
     constant Bvh8Params& faceU [[buffer(0)]],
     constant Bvh8Params& edgeU [[buffer(1)]],
@@ -811,6 +820,9 @@ kernel void bvh8_refit_both_bottom(
     device BvhBounds* edgeScratchOut [[buffer(8)]],
     device float4* pos4Out [[buffer(9)]],
     device atomic_uint* pairCounts [[buffer(10)]],
+    device const uint* vertComp [[buffer(11)]],
+    device const float4* prevPos4 [[buffer(12)]],
+    device float4* predPos4Out [[buffer(13)]],
     uint tgId [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]]
 ) {
@@ -821,12 +833,18 @@ kernel void bvh8_refit_both_bottom(
 
     uint fTg = (faceU.primCount + 511u) >> 9u;
     uint eTg = (edgeU.primCount + 511u) >> 9u;
+    float sweep = faceU.sweepScale;
 
     if (tgId >= fTg + eTg) {
         uint v = (tgId - fTg - eTg) * 512u + lid;
         if (v < faceU.vertexCount) {
             uint o = v * 3u;
-            pos4Out[v] = float4(pos[o], pos[o + 1u], pos[o + 2u], 0.0f);
+            float3 p = float3(pos[o], pos[o + 1u], pos[o + 2u]);
+            pos4Out[v] = float4(p, as_type<float>(vertComp[v]));
+            if (faceU.saveAmortCache != 0u) {
+                float3 pPred = (sweep > 0.0f) ? (p + (p - prevPos4[v].xyz) * sweep) : p;
+                predPos4Out[v] = float4(pPred, 0.0f);
+            }
         }
         return;
     }
@@ -854,12 +872,25 @@ kernel void bvh8_refit_both_bottom(
             float3 c = bvhReadV3(pos, fv.z);
             lo = min(a, min(b, c));
             hi = max(a, max(b, c));
+            if (sweep > 0.0f) {
+                float3 aP = a + (a - prevPos4[fv.x].xyz) * sweep;
+                float3 bP = b + (b - prevPos4[fv.y].xyz) * sweep;
+                float3 cP = c + (c - prevPos4[fv.z].xyz) * sweep;
+                lo = min(lo, min(aP, min(bP, cP)));
+                hi = max(hi, max(aP, max(bP, cP)));
+            }
         } else {
             uint4 ev = edgeVertsOrdered[idx];
             float3 a = bvhReadV3(pos, ev.x);
             float3 b = bvhReadV3(pos, ev.y);
             lo = min(a, b);
             hi = max(a, b);
+            if (sweep > 0.0f) {
+                float3 aP = a + (a - prevPos4[ev.x].xyz) * sweep;
+                float3 bP = b + (b - prevPos4[ev.y].xyz) * sweep;
+                lo = min(lo, min(aP, bP));
+                hi = max(hi, max(aP, bP));
+            }
         }
     }
     sLo[lid] = lo;
@@ -973,47 +1004,97 @@ kernel void bvh8_refit_both_upper(
     }
 }
 
-kernel void bvh8_query_both(
+constant float BVH_LOCAL_CREASE_R2 = 0.0024f * 0.0024f;
+constant uint BVH_INVALID_ID = 0xFFFFFFFFu;
+constant bool kBvhAmort [[function_constant(0)]];
+
+// Convert squared radius (m^2) into pre-scaled BVH8 FP16 squared units (32^2 = 1024x).
+inline half bvh8ScaleR2Half(float r2) {
+    return half(min(r2 * BVH_FP16_SCALE2 * 1.005f + 1.0e-3f, 65000.0f));
+}
+
+inline bool bvh8InTop4(uint id, thread const uint* topId, uint topCnt) {
+    for (uint i = 0u; i < topCnt; i++) if (topId[i] == id) return true;
+    return false;
+}
+
+inline void bvh8InsertTop4(
+    uint val, float d2,
+    thread uint* topVal, thread float* topD2,
+    thread uint& topCnt, thread uint& worstIdx, thread float& r2
+) {
+    if (topCnt < 4u) {
+        topVal[topCnt] = val;
+        topD2[topCnt] = d2;
+        topCnt++;
+        if (topCnt == 4u) {
+            uint w0 = (topD2[1] > topD2[0]) ? 1u : 0u;
+            uint w1 = (topD2[3] > topD2[2]) ? 3u : 2u;
+            worstIdx = (topD2[w1] > topD2[w0]) ? w1 : w0;
+            r2 = topD2[worstIdx];
+        }
+    } else if (d2 < r2) {
+        topVal[worstIdx] = val;
+        topD2[worstIdx] = d2;
+        uint w0 = (topD2[1] > topD2[0]) ? 1u : 0u;
+        uint w1 = (topD2[3] > topD2[2]) ? 3u : 2u;
+        worstIdx = (topD2[w1] > topD2[w0]) ? w1 : w0;
+        r2 = topD2[worstIdx];
+    }
+}
+
+// ---------- Split VT Query: specialized at compile time via kBvhAmort (zero register overhead for s=1!) ----------
+kernel void bvh8_query_vt(
     constant Bvh8Params& faceU [[buffer(0)]],
-    constant Bvh8Params& edgeU [[buffer(1)]],
-    constant uint& vtTgCount [[buffer(2)]],
-    device const float4* pos4 [[buffer(3)]],
-    device const uint* vertOrder [[buffer(4)]],
-    device const uint4* faceVertsOrdered [[buffer(5)]],
-    device const uint4* edgeVertsOrdered [[buffer(6)]],
-    device const Bvh8Node* faceNodes [[buffer(7)]],
-    device const Bvh8Node* edgeNodes [[buffer(8)]],
-    device atomic_uint* pairCounts [[buffer(9)]],
-    device uint* vtPairV [[buffer(10)]],
-    device uint* vtPairF [[buffer(11)]],
-    device uint* eePair0 [[buffer(12)]],
-    device uint* eePair1 [[buffer(13)]],
-    device const uint4* vertAdj8 [[buffer(14)]],
-    uint tgId [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]],
-    uint tgSize [[threads_per_threadgroup]]
+    device const float4* pos4 [[buffer(1)]],
+    device const uint* vertOrder [[buffer(2)]],
+    device const uint4* faceVertsOrdered [[buffer(3)]],
+    device const Bvh8Node* faceNodes [[buffer(4)]],
+    device atomic_uint* pairCounts [[buffer(5)]],
+    device uint* vtPairV [[buffer(6)]],
+    device uint* vtPairF [[buffer(7)]],
+    device const uint4* vertAdj8 [[buffer(8)]],
+    device const float4* predPos4 [[buffer(9)]],
+    device uint4* amortVtCache [[buffer(10)]],
+    uint tid [[thread_position_in_grid]]
 ) {
     constexpr uint TOP_K = 4u;
     uint stack[32];
-    uint topId[TOP_K];
+    uint topId[TOP_K] = { BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID };
     float topD2[TOP_K];
     uint topCnt = 0u;
     uint worstIdx = 0u;
     int sp = 0;
 
-    if (tgId < vtTgCount) {
-        uint tid = tgId * tgSize + lid;
-        bool active = (tid < faceU.vertexCount);
-        uint v = active ? vertOrder[tid] : 0u;
-        float3 p = active ? pos4[v].xyz : float3(0.0f);
+    bool active = (tid < faceU.vertexCount);
+    uint v = active ? vertOrder[tid] : 0u;
+
+    if (active) {
+        float4 p4 = pos4[v];
+        float3 p = p4.xyz;
+        uint myComp = as_type<uint>(p4.w);
         float r2 = faceU.queryRadiusSq;
-        half3 loH = bvh4RoundDownHalf3(p);
-        half3 hiH = bvh4RoundUpHalf3(p);
-        half r2H = half(r2 * 1.005f + 1.0e-6f);
+
+        // Amortized s=2 tracks Top-4 predicted next-step ordered faces; eliminated at compile time for s=1.
+        uint cOrd[TOP_K] = { BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID };
+        float cD2[TOP_K];
+        uint cCnt = 0u;
+        uint cWorstIdx = 0u;
+        float cR2 = faceU.queryRadiusSq;
+
+        float3 qLo = p, qHi = p;
+        if (kBvhAmort) {
+            float3 pPredInit = predPos4[v].xyz;
+            qLo = min(p, pPredInit);
+            qHi = max(p, pPredInit);
+        }
+        half3 loH = bvh4RoundDownHalf3(qLo * BVH_FP16_SCALE);
+        half3 hiH = bvh4RoundUpHalf3(qHi * BVH_FP16_SCALE);
+        half r2H = bvh8ScaleR2Half(r2);
 
         uint curLvl = faceU.numLevels - 1u;
         uint curIdx = 0u;
-        bool hasNode = active;
+        bool hasNode = true;
 
         while (hasNode) {
             Bvh8Node nd = faceNodes[faceU.levelOffset[curLvl] + curIdx];
@@ -1037,44 +1118,47 @@ kernel void bvh8_query_both(
                       | (uint(d21.w <= r2H) << 7u));
 
             if (curLvl == 0u) {
-                uint pBase = curIdx << 3u;
                 if (mask != 0u) {
+                    // Keep 1-ring adjacency & pPred scoped to leaf evaluation so internal-node traversal
+                    // stays below the Apple GPU register-file occupancy cliff.
+                    uint pBase = curIdx << 3u;
                     bool adjLoaded = false;
-                    uint4 adj0 = uint4(0xFFFFFFFFu), adj1 = uint4(0xFFFFFFFFu);
+                    uint4 adj0 = uint4(BVH_INVALID_ID), adj1 = uint4(BVH_INVALID_ID);
+                    float3 pPred = kBvhAmort ? predPos4[v].xyz : p;
+
                     while (mask != 0u) {
                         uint c = ctz(mask);
                         mask &= (mask - 1u);
-                        uint4 fv = faceVertsOrdered[pBase + c];
+                        uint k = pBase + c;
+                        uint4 fv = faceVertsOrdered[k];
                         uint a = fv.x, b = fv.y, cc = fv.z;
                         if (v == a || v == b || v == cc) continue;
-                        if (!adjLoaded) {
-                            adj0 = vertAdj8[v * 2u];
-                            adj1 = vertAdj8[v * 2u + 1u];
-                            adjLoaded = true;
+
+                        float4 pa4 = pos4[a];
+                        bool isLocal = false;
+                        if (as_type<uint>(pa4.w) == myComp) {
+                            if (!adjLoaded) { adj0 = vertAdj8[v * 2u]; adj1 = vertAdj8[v * 2u + 1u]; adjLoaded = true; }
+                            isLocal = any(adj0 == a) || any(adj1 == a) || any(adj0 == b) || any(adj1 == b) || any(adj0 == cc) || any(adj1 == cc);
                         }
-                        if (any(adj0 == a) || any(adj1 == a) || any(adj0 == b) || any(adj1 == b) || any(adj0 == cc) || any(adj1 == cc)) continue;
-                        float d2 = bvhTriDistSqBounded(pos4[a].xyz, pos4[b].xyz, pos4[cc].xyz, p, r2);
-                        if (d2 < r2) {
-                            if (topCnt < TOP_K) {
-                                topId[topCnt] = fv.w;
-                                topD2[topCnt] = d2;
-                                topCnt++;
-                                if (topCnt == TOP_K) {
-                                    uint w0 = (topD2[1] > topD2[0]) ? 1u : 0u;
-                                    uint w1 = (topD2[3] > topD2[2]) ? 3u : 2u;
-                                    worstIdx = (topD2[w1] > topD2[w0]) ? w1 : w0;
-                                    r2 = topD2[worstIdx];
-                                    r2H = half(r2 * 1.005f + 1.0e-6f);
-                                }
-                            } else {
-                                topId[worstIdx] = fv.w;
-                                topD2[worstIdx] = d2;
-                                uint w0 = (topD2[1] > topD2[0]) ? 1u : 0u;
-                                uint w1 = (topD2[3] > topD2[2]) ? 3u : 2u;
-                                worstIdx = (topD2[w1] > topD2[w0]) ? w1 : w0;
-                                r2 = topD2[worstIdx];
-                                r2H = half(r2 * 1.005f + 1.0e-6f);
+
+                        bool tightened = false;
+                        float limitNow = isLocal ? min(r2, BVH_LOCAL_CREASE_R2) : r2;
+                        float d2Now = bvhTriDistSqBounded(pa4.xyz, pos4[b].xyz, pos4[cc].xyz, p, limitNow);
+                        if (d2Now < limitNow) {
+                            bvh8InsertTop4(fv.w, d2Now, topId, topD2, topCnt, worstIdx, r2);
+                            tightened = true;
+                        }
+
+                        if (kBvhAmort) {
+                            float limitPred = isLocal ? min(cR2, BVH_LOCAL_CREASE_R2) : cR2;
+                            float d2Pred = bvhTriDistSqBounded(predPos4[a].xyz, predPos4[b].xyz, predPos4[cc].xyz, pPred, limitPred);
+                            if (d2Pred < limitPred) {
+                                bvh8InsertTop4(k, d2Pred, cOrd, cD2, cCnt, cWorstIdx, cR2);
+                                tightened = true;
                             }
+                        }
+                        if (tightened) {
+                            r2H = bvh8ScaleR2Half(kBvhAmort ? max(r2, cR2) : r2);
                         }
                     }
                 }
@@ -1096,7 +1180,7 @@ kernel void bvh8_query_both(
                         while (mask != 0u) {
                             uint c = ctz(mask);
                             mask &= (mask - 1u);
-                            stack[sp++] = cLvl | (cBase + c);
+                            if (sp < 32) stack[sp++] = cLvl | (cBase + c);
                         }
                     }
                     curLvl = nextLvl;
@@ -1111,36 +1195,85 @@ kernel void bvh8_query_both(
             }
         }
 
-        uint simdTotal = simd_sum(topCnt);
-        if (simdTotal > 0u) {
-            uint baseSlot = 0u;
-            if (simd_is_first()) {
-                baseSlot = atomic_fetch_add_explicit(&pairCounts[0], simdTotal, memory_order_relaxed);
-            }
-            baseSlot = simd_broadcast_first(baseSlot) + simd_prefix_exclusive_sum(topCnt);
-            for (uint i = 0u; i < topCnt; i++) {
-                uint s = baseSlot + i;
-                if (s < faceU.maxPairs) { vtPairV[s] = v; vtPairF[s] = topId[i]; }
+        if (kBvhAmort) {
+            if (cCnt > 0u) {
+                amortVtCache[tid] = uint4(cOrd[0], cOrd[1], cOrd[2], cOrd[3]);
+            } else {
+                amortVtCache[tid].x = BVH_INVALID_ID;
             }
         }
-    } else {
-        uint qIdx = (tgId - vtTgCount) * tgSize + lid;
-        bool active = (qIdx < edgeU.primCount);
-        uint4 ev = active ? edgeVertsOrdered[qIdx] : uint4(0u);
-        uint u0 = ev.x, u1 = ev.y, origE = ev.z;
-        float3 p0 = active ? pos4[u0].xyz : float3(0.0f);
-        float3 p1 = active ? pos4[u1].xyz : float3(0.0f);
+    }
+
+    uint simdTotal = simd_sum(topCnt);
+    if (simdTotal > 0u) {
+        uint baseSlot = 0u;
+        if (simd_is_first()) {
+            baseSlot = atomic_fetch_add_explicit(&pairCounts[0], simdTotal, memory_order_relaxed);
+        }
+        baseSlot = simd_broadcast_first(baseSlot) + simd_prefix_exclusive_sum(topCnt);
+        for (uint i = 0u; i < topCnt; i++) {
+            uint s = baseSlot + i;
+            if (s < faceU.maxPairs) { vtPairV[s] = v; vtPairF[s] = topId[i]; }
+        }
+    }
+}
+
+// ---------- Split EE Query: specialized at compile time via kBvhAmort (zero register overhead for s=1!) ----------
+kernel void bvh8_query_ee(
+    constant Bvh8Params& edgeU [[buffer(0)]],
+    device const float4* pos4 [[buffer(1)]],
+    device const uint4* edgeVertsOrdered [[buffer(2)]],
+    device const Bvh8Node* edgeNodes [[buffer(3)]],
+    device atomic_uint* pairCounts [[buffer(4)]],
+    device uint* eePair0 [[buffer(5)]],
+    device uint* eePair1 [[buffer(6)]],
+    device const uint4* vertAdj8 [[buffer(7)]],
+    device const float4* predPos4 [[buffer(8)]],
+    device uint4* amortEeCache [[buffer(9)]],
+    uint qIdx [[thread_position_in_grid]]
+) {
+    constexpr uint TOP_K = 4u;
+    uint stack[32];
+    uint topId[TOP_K] = { BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID };
+    float topD2[TOP_K];
+    uint topCnt = 0u;
+    uint worstIdx = 0u;
+    int sp = 0;
+
+    bool active = (qIdx < edgeU.primCount);
+    uint4 ev = active ? edgeVertsOrdered[qIdx] : uint4(0u);
+    uint u0 = ev.x, u1 = ev.y, origE = ev.z;
+
+    if (active) {
+        float4 p04 = pos4[u0];
+        float3 p0 = p04.xyz;
+        uint myComp = as_type<uint>(p04.w);
+        float3 p1 = pos4[u1].xyz;
         float3 d1 = p1 - p0;
         float aLen2 = dot(d1, d1);
         float invA = 1.0f / max(aLen2, 1.0e-12f);
-        half3 loH = bvh4RoundDownHalf3(min(p0, p1));
-        half3 hiH = bvh4RoundUpHalf3(max(p0, p1));
         float r2 = edgeU.queryRadiusSq;
-        half r2H = half(r2 * 1.005f + 1.0e-6f);
+
+        uint cOrd[TOP_K] = { BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID };
+        float cD2[TOP_K];
+        uint cCnt = 0u;
+        uint cWorstIdx = 0u;
+        float cR2 = edgeU.queryRadiusSq;
+
+        float3 qLo = min(p0, p1), qHi = max(p0, p1);
+        if (kBvhAmort) {
+            float3 p0P = predPos4[u0].xyz;
+            float3 p1P = predPos4[u1].xyz;
+            qLo = min(qLo, min(p0P, p1P));
+            qHi = max(qHi, max(p0P, p1P));
+        }
+        half3 loH = bvh4RoundDownHalf3(qLo * BVH_FP16_SCALE);
+        half3 hiH = bvh4RoundUpHalf3(qHi * BVH_FP16_SCALE);
+        half r2H = bvh8ScaleR2Half(r2);
 
         uint curLvl = edgeU.numLevels - 1u;
         uint curIdx = 0u;
-        bool hasNode = active;
+        bool hasNode = true;
 
         while (hasNode) {
             Bvh8Node nd = edgeNodes[edgeU.levelOffset[curLvl] + curIdx];
@@ -1170,44 +1303,55 @@ kernel void bvh8_query_both(
                     mask &= (0xFFu << skip);
                 }
                 if (mask != 0u) {
+                    // Keep 1-ring adjacency (16 regs) & predicted edge endpoints (11 regs) scoped to leaf
+                    // evaluation so internal-node traversal stays spill-free on Apple Silicon.
                     bool adjLoaded = false;
-                    uint4 u0a0 = uint4(0xFFFFFFFFu), u0a1 = uint4(0xFFFFFFFFu);
-                    uint4 u1a0 = uint4(0xFFFFFFFFu), u1a1 = uint4(0xFFFFFFFFu);
+                    uint4 u0a0 = uint4(BVH_INVALID_ID), u0a1 = uint4(BVH_INVALID_ID);
+                    uint4 u1a0 = uint4(BVH_INVALID_ID), u1a1 = uint4(BVH_INVALID_ID);
+                    float3 p0Pred = kBvhAmort ? predPos4[u0].xyz : p0;
+                    float3 p1Pred = kBvhAmort ? predPos4[u1].xyz : p1;
+                    float3 d1Pred = p1Pred - p0Pred;
+                    float aLen2Pred = dot(d1Pred, d1Pred);
+                    float invAPred = 1.0f / max(aLen2Pred, 1.0e-12f);
+
                     while (mask != 0u) {
                         uint c = ctz(mask);
                         mask &= (mask - 1u);
-                        uint4 ov = edgeVertsOrdered[pBase + c];
+                        uint k = pBase + c;
+                        uint4 ov = edgeVertsOrdered[k];
                         uint v0 = ov.x, v1 = ov.y;
                         if (u0 == v0 || u0 == v1 || u1 == v0 || u1 == v1) continue;
-                        if (!adjLoaded) {
-                            u0a0 = vertAdj8[u0 * 2u]; u0a1 = vertAdj8[u0 * 2u + 1u];
-                            u1a0 = vertAdj8[u1 * 2u]; u1a1 = vertAdj8[u1 * 2u + 1u];
-                            adjLoaded = true;
-                        }
-                        if (any(u0a0 == v0) || any(u0a1 == v0) || any(u1a0 == v0) || any(u1a1 == v0) ||
-                            any(u0a0 == v1) || any(u0a1 == v1) || any(u1a0 == v1) || any(u1a1 == v1)) continue;
-                        float d2 = bvhEdgeDistSqFast(p0, d1, aLen2, invA, pos4[v0].xyz, pos4[v1].xyz);
-                        if (d2 < r2) {
-                            if (topCnt < TOP_K) {
-                                topId[topCnt] = ov.z;
-                                topD2[topCnt] = d2;
-                                topCnt++;
-                                if (topCnt == TOP_K) {
-                                    uint w0 = (topD2[1] > topD2[0]) ? 1u : 0u;
-                                    uint w1 = (topD2[3] > topD2[2]) ? 3u : 2u;
-                                    worstIdx = (topD2[w1] > topD2[w0]) ? w1 : w0;
-                                    r2 = topD2[worstIdx];
-                                    r2H = half(r2 * 1.005f + 1.0e-6f);
-                                }
-                            } else {
-                                topId[worstIdx] = ov.z;
-                                topD2[worstIdx] = d2;
-                                uint w0 = (topD2[1] > topD2[0]) ? 1u : 0u;
-                                uint w1 = (topD2[3] > topD2[2]) ? 3u : 2u;
-                                worstIdx = (topD2[w1] > topD2[w0]) ? w1 : w0;
-                                r2 = topD2[worstIdx];
-                                r2H = half(r2 * 1.005f + 1.0e-6f);
+
+                        float4 q04 = pos4[v0];
+                        bool isLocal = false;
+                        if (as_type<uint>(q04.w) == myComp) {
+                            if (!adjLoaded) {
+                                u0a0 = vertAdj8[u0 * 2u]; u0a1 = vertAdj8[u0 * 2u + 1u];
+                                u1a0 = vertAdj8[u1 * 2u]; u1a1 = vertAdj8[u1 * 2u + 1u];
+                                adjLoaded = true;
                             }
+                            isLocal = any(u0a0 == v0) || any(u0a1 == v0) || any(u1a0 == v0) || any(u1a1 == v0)
+                                   || any(u0a0 == v1) || any(u0a1 == v1) || any(u1a0 == v1) || any(u1a1 == v1);
+                        }
+
+                        bool tightened = false;
+                        float limitNow = isLocal ? min(r2, BVH_LOCAL_CREASE_R2) : r2;
+                        float d2Now = bvhEdgeDistSqFast(p0, d1, aLen2, invA, q04.xyz, pos4[v1].xyz);
+                        if (d2Now < limitNow) {
+                            bvh8InsertTop4(ov.z, d2Now, topId, topD2, topCnt, worstIdx, r2);
+                            tightened = true;
+                        }
+
+                        if (kBvhAmort) {
+                            float limitPred = isLocal ? min(cR2, BVH_LOCAL_CREASE_R2) : cR2;
+                            float d2Pred = bvhEdgeDistSqFast(p0Pred, d1Pred, aLen2Pred, invAPred, predPos4[v0].xyz, predPos4[v1].xyz);
+                            if (d2Pred < limitPred) {
+                                bvh8InsertTop4(k, d2Pred, cOrd, cD2, cCnt, cWorstIdx, cR2);
+                                tightened = true;
+                            }
+                        }
+                        if (tightened) {
+                            r2H = bvh8ScaleR2Half(kBvhAmort ? max(r2, cR2) : r2);
                         }
                     }
                 }
@@ -1234,7 +1378,7 @@ kernel void bvh8_query_both(
                         while (mask != 0u) {
                             uint c = ctz(mask);
                             mask &= (mask - 1u);
-                            stack[sp++] = cLvl | (cBase + c);
+                            if (sp < 32) stack[sp++] = cLvl | (cBase + c);
                         }
                     }
                     curLvl = nextLvl;
@@ -1249,17 +1393,216 @@ kernel void bvh8_query_both(
             }
         }
 
-        uint simdTotal = simd_sum(topCnt);
-        if (simdTotal > 0u) {
-            uint baseSlot = 0u;
-            if (simd_is_first()) {
-                baseSlot = atomic_fetch_add_explicit(&pairCounts[1], simdTotal, memory_order_relaxed);
+        if (kBvhAmort) {
+            if (cCnt > 0u) {
+                amortEeCache[qIdx] = uint4(cOrd[0], cOrd[1], cOrd[2], cOrd[3]);
+            } else {
+                amortEeCache[qIdx].x = BVH_INVALID_ID;
             }
-            baseSlot = simd_broadcast_first(baseSlot) + simd_prefix_exclusive_sum(topCnt);
-            for (uint i = 0u; i < topCnt; i++) {
-                uint s = baseSlot + i;
-                if (s < edgeU.maxPairs) { eePair0[s] = origE; eePair1[s] = topId[i]; }
+        }
+    }
+
+    uint simdTotal = simd_sum(topCnt);
+    if (simdTotal > 0u) {
+        uint baseSlot = 0u;
+        if (simd_is_first()) {
+            baseSlot = atomic_fetch_add_explicit(&pairCounts[1], simdTotal, memory_order_relaxed);
+        }
+        baseSlot = simd_broadcast_first(baseSlot) + simd_prefix_exclusive_sum(topCnt);
+        for (uint i = 0u; i < topCnt; i++) {
+            uint s = baseSlot + i;
+            if (s < edgeU.maxPairs) { eePair0[s] = origE; eePair1[s] = topId[i]; }
+        }
+    }
+}
+
+// ---------- Odd-Step Amortized Kernels (Zero BVH Refit / Traversal!) ----------
+kernel void bvh8_amort_clear_pack(
+    constant Bvh8Params& faceU [[buffer(0)]],
+    device const float* pos [[buffer(1)]],
+    device const uint* vertComp [[buffer(2)]],
+    device float4* pos4Out [[buffer(3)]],
+    device atomic_uint* pairCounts [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid == 0u) {
+        atomic_store_explicit(&pairCounts[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&pairCounts[1], 0u, memory_order_relaxed);
+    }
+    if (gid < faceU.vertexCount) {
+        uint o = gid * 3u;
+        pos4Out[gid] = float4(pos[o], pos[o + 1u], pos[o + 2u], as_type<float>(vertComp[gid]));
+    }
+}
+
+kernel void bvh8_rescore_vt(
+    constant Bvh8Params& faceU [[buffer(0)]],
+    device const float4* pos4 [[buffer(1)]],
+    device const uint* faces [[buffer(2)]],
+    device const uint4* amortVtCache [[buffer(3)]],
+    device const uint4* vertAdj8 [[buffer(4)]],
+    device atomic_uint* pairCounts [[buffer(5)]],
+    device uint* vtPairV [[buffer(6)]],
+    device uint* vtPairF [[buffer(7)]],
+    device const uint4* faceAdj4 [[buffer(8)]],
+    device const uint* vertOrder [[buffer(9)]],
+    device const uint4* faceVertsOrdered [[buffer(10)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint topId[4] = { BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID };
+    float topD2[4];
+    uint topCnt = 0u;
+    uint worstIdx = 0u;
+    uint v = 0u;
+
+    if (tid < faceU.vertexCount) {
+        uint4 c0 = amortVtCache[tid];
+        if (c0.x != BVH_INVALID_ID) {
+            v = vertOrder[tid];
+            uint cands[4] = { c0.x, c0.y, c0.z, c0.w };
+            float4 p4 = pos4[v];
+            float3 p = p4.xyz;
+            uint myComp = as_type<uint>(p4.w);
+            float r2 = faceU.queryRadiusSq;
+            bool adjLoaded = false;
+            uint4 adj0 = uint4(BVH_INVALID_ID), adj1 = uint4(BVH_INVALID_ID);
+
+            for (uint i = 0u; i < 4u; i++) {
+                uint k = cands[i];
+                if (k >= faceU.primCount) continue;
+                uint4 fv = faceVertsOrdered[k];
+                uint f = fv.w;
+                if (bvh8InTop4(f, topId, topCnt)) continue;
+                uint a = fv.x, b = fv.y, cc = fv.z;
+                if (v == a || v == b || v == cc) continue;
+                float4 pa4 = pos4[a];
+                bool isLocal = false;
+                if (as_type<uint>(pa4.w) == myComp) {
+                    if (!adjLoaded) { adj0 = vertAdj8[v * 2u]; adj1 = vertAdj8[v * 2u + 1u]; adjLoaded = true; }
+                    isLocal = any(adj0 == a) || any(adj1 == a) || any(adj0 == b) || any(adj1 == b) || any(adj0 == cc) || any(adj1 == cc);
+                }
+                float limitD2 = isLocal ? min(r2, BVH_LOCAL_CREASE_R2) : r2;
+                float d2 = bvhTriDistSqBounded(pa4.xyz, pos4[b].xyz, pos4[cc].xyz, p, limitD2);
+                if (d2 < limitD2) {
+                    bvh8InsertTop4(f, d2, topId, topD2, topCnt, worstIdx, r2);
+                }
             }
+            // 1-ring target-face expansion around closest hit for sliding / accelerating surfaces
+            if (topCnt > 0u) {
+                uint min0 = 0u;
+                for (uint k = 1u; k < topCnt; k++) if (topD2[k] < topD2[min0]) min0 = k;
+                uint4 fa = faceAdj4[topId[min0]];
+                uint extra[3] = { fa.x, fa.y, fa.z };
+                for (uint i = 0u; i < 3u; i++) {
+                    uint f = extra[i];
+                    if (f >= faceU.primCount || bvh8InTop4(f, topId, topCnt)) continue;
+                    uint fo = f * 3u;
+                    uint a = faces[fo], b = faces[fo + 1u], cc = faces[fo + 2u];
+                    if (v == a || v == b || v == cc) continue;
+                    float4 pa4 = pos4[a];
+                    bool isLocal = false;
+                    if (as_type<uint>(pa4.w) == myComp) {
+                        if (!adjLoaded) { adj0 = vertAdj8[v * 2u]; adj1 = vertAdj8[v * 2u + 1u]; adjLoaded = true; }
+                        isLocal = any(adj0 == a) || any(adj1 == a) || any(adj0 == b) || any(adj1 == b) || any(adj0 == cc) || any(adj1 == cc);
+                    }
+                    float limitD2 = isLocal ? min(r2, BVH_LOCAL_CREASE_R2) : r2;
+                    float d2 = bvhTriDistSqBounded(pa4.xyz, pos4[b].xyz, pos4[cc].xyz, p, limitD2);
+                    if (d2 < limitD2) {
+                        bvh8InsertTop4(f, d2, topId, topD2, topCnt, worstIdx, r2);
+                    }
+                }
+            }
+        }
+    }
+
+    uint simdTotal = simd_sum(topCnt);
+    if (simdTotal > 0u) {
+        uint baseSlot = 0u;
+        if (simd_is_first()) {
+            baseSlot = atomic_fetch_add_explicit(&pairCounts[0], simdTotal, memory_order_relaxed);
+        }
+        baseSlot = simd_broadcast_first(baseSlot) + simd_prefix_exclusive_sum(topCnt);
+        for (uint i = 0u; i < topCnt; i++) {
+            uint s = baseSlot + i;
+            if (s < faceU.maxPairs) { vtPairV[s] = v; vtPairF[s] = topId[i]; }
+        }
+    }
+}
+
+kernel void bvh8_rescore_ee(
+    constant Bvh8Params& edgeU [[buffer(0)]],
+    device const float4* pos4 [[buffer(1)]],
+    device const uint4* edgeVertsOrdered [[buffer(2)]],
+    device const uint4* amortEeCache [[buffer(3)]],
+    device const uint4* vertAdj8 [[buffer(4)]],
+    device atomic_uint* pairCounts [[buffer(5)]],
+    device uint* eePair0 [[buffer(6)]],
+    device uint* eePair1 [[buffer(7)]],
+    uint qIdx [[thread_position_in_grid]]
+) {
+    uint topId[4] = { BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID, BVH_INVALID_ID };
+    float topD2[4];
+    uint topCnt = 0u;
+    uint worstIdx = 0u;
+    uint origE = 0u;
+
+    if (qIdx < edgeU.primCount) {
+        uint4 c0 = amortEeCache[qIdx];
+        if (c0.x != BVH_INVALID_ID) {
+            uint cands[4] = { c0.x, c0.y, c0.z, c0.w };
+            uint4 ev = edgeVertsOrdered[qIdx];
+            uint u0 = ev.x, u1 = ev.y;
+            origE = ev.z;
+            float4 p04 = pos4[u0];
+            float3 p0 = p04.xyz;
+            uint myComp = as_type<uint>(p04.w);
+            float3 p1 = pos4[u1].xyz;
+            float3 d1 = p1 - p0;
+            float aLen2 = dot(d1, d1);
+            float invA = 1.0f / max(aLen2, 1.0e-12f);
+            float r2 = edgeU.queryRadiusSq;
+
+            bool adjLoaded = false;
+            uint4 u0a0 = uint4(BVH_INVALID_ID), u0a1 = uint4(BVH_INVALID_ID);
+            uint4 u1a0 = uint4(BVH_INVALID_ID), u1a1 = uint4(BVH_INVALID_ID);
+
+            for (uint i = 0u; i < 4u; i++) {
+                uint k = cands[i];
+                if (k >= edgeU.primCount) continue;
+                uint4 ov = edgeVertsOrdered[k];
+                if (bvh8InTop4(ov.z, topId, topCnt)) continue;
+                uint v0 = ov.x, v1 = ov.y;
+                if (u0 == v0 || u0 == v1 || u1 == v0 || u1 == v1) continue;
+                float4 q04 = pos4[v0];
+                bool isLocal = false;
+                if (as_type<uint>(q04.w) == myComp) {
+                    if (!adjLoaded) {
+                        u0a0 = vertAdj8[u0 * 2u]; u0a1 = vertAdj8[u0 * 2u + 1u];
+                        u1a0 = vertAdj8[u1 * 2u]; u1a1 = vertAdj8[u1 * 2u + 1u];
+                        adjLoaded = true;
+                    }
+                    isLocal = any(u0a0 == v0) || any(u0a1 == v0) || any(u1a0 == v0) || any(u1a1 == v0)
+                           || any(u0a0 == v1) || any(u0a1 == v1) || any(u1a0 == v1) || any(u1a1 == v1);
+                }
+                float limitD2 = isLocal ? min(r2, BVH_LOCAL_CREASE_R2) : r2;
+                float d2 = bvhEdgeDistSqFast(p0, d1, aLen2, invA, q04.xyz, pos4[v1].xyz);
+                if (d2 < limitD2) {
+                    bvh8InsertTop4(ov.z, d2, topId, topD2, topCnt, worstIdx, r2);
+                }
+            }
+        }
+    }
+
+    uint simdTotal = simd_sum(topCnt);
+    if (simdTotal > 0u) {
+        uint baseSlot = 0u;
+        if (simd_is_first()) {
+            baseSlot = atomic_fetch_add_explicit(&pairCounts[1], simdTotal, memory_order_relaxed);
+        }
+        baseSlot = simd_broadcast_first(baseSlot) + simd_prefix_exclusive_sum(topCnt);
+        for (uint i = 0u; i < topCnt; i++) {
+            uint s = baseSlot + i;
+            if (s < edgeU.maxPairs) { eePair0[s] = origE; eePair1[s] = topId[i]; }
         }
     }
 }
