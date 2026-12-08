@@ -16,7 +16,7 @@ public struct CollisionMesh {
     public let vertAdj8: [UInt32]       // [V * 8]: pure 1-ring neighbors (used by BVH8 lazy leaf exclusion)
     public let faceAdj4: [UInt32]       // [F * 4]: 3 edge-adjacent + 1 2-hop face
     public let faceEdges: [UInt32]      // [F * 3]: 3 edge IDs per face (for VT-derived EE)
-    public let edgeAdj8: [UInt32]       // [E * 8]: up to 6 vertex-adjacent + 2 2-hop edges
+    public let edgeAdj8: [UInt32]       // [E * 8]: slots 0..5 = balanced 1-ring vertex-sharing edges; slots 6..7 = closest canonical (nne > e) non-1-ring 2-ring edges
     public let compIds: [UInt32]        // [V]: connected component ID per vertex
 
     /// Build all topology tables automatically from raw triangle mesh `(restPositions, faces)`.
@@ -201,39 +201,81 @@ public struct CollisionMesh {
         }
         self.faceAdj4 = fAdj4
 
-        // 6) Edge adjacency (up to 6 vertex-sharing edges + 2 2-hop edges)
+        // 6) Edge adjacency table (fixed 8-slot layout per edge):
+        //    - Slots 0..5: up to 6 1-ring vertex-sharing edges interleaved across endpoints (a, b)
+        //      so Graph-JFA pulls and target-edge expansion cover both ends symmetrically.
+        //    - Slots 6..7: up to 2 closest canonical (nne > e) non-1-ring 2-ring edges.
+        //      An edge (va, vb) passes 1-ring exclusion iff neither endpoint lies in
+        //      {a, b} U vRing1[a] U vRing1[b]; seeding these directly lets fine meshes
+        //      (where 2-ring edge distance < queryRadius) discover same-layer pairs cleanly.
         var eAdj8 = [UInt32](repeating: UInt32.max, count: eCount * 8)
+        var exclStamp = [Int32](repeating: -1, count: vCount)
+        var ring1Scratch = [Int]()
+        ring1Scratch.reserveCapacity(16)
+
         for e in 0..<eCount {
             let a = Int(edgeList[e * 2]), b = Int(edgeList[e * 2 + 1])
-            var adj = [UInt32]()
-            for ne in vEdges[a] where Int(ne) != e { adj.append(ne) }
-            for ne in vEdges[b] where Int(ne) != e && !adj.contains(ne) { adj.append(ne) }
+            var adjA = [UInt32]()
+            var adjB = [UInt32]()
+            for ne in vEdges[a] where Int(ne) != e { adjA.append(ne) }
+            for ne in vEdges[b] where Int(ne) != e && !adjA.contains(ne) { adjB.append(ne) }
+
+            // Interleave endpoint a and endpoint b so the first 2, 4, and 6 slots stay balanced.
             var out = 0
-            for i in 0..<min(6, adj.count) {
-                eAdj8[e * 8 + out] = adj[i]
-                out += 1
+            let maxAB = max(adjA.count, adjB.count)
+            for i in 0..<maxAB {
+                if i < adjA.count && out < 6 { eAdj8[e * 8 + out] = adjA[i]; out += 1 }
+                if i < adjB.count && out < 6 { eAdj8[e * 8 + out] = adjB[i]; out += 1 }
             }
-            if !adj.isEmpty && out < 8 {
-                let first = Int(adj[0])
-                let fa = Int(edgeList[first * 2]), fb = Int(edgeList[first * 2 + 1])
-                for nne in vEdges[fa] + vEdges[fb] {
-                    if Int(nne) != e && !adj.contains(nne) && out < 8 {
-                        eAdj8[e * 8 + out] = nne
-                        out += 1
-                        break
+
+            // Stamp {a, b} U vRing1[a] U vRing1[b] in O(deg) with zero per-edge heap allocations.
+            let stamp = Int32(e)
+            exclStamp[a] = stamp
+            exclStamp[b] = stamp
+            ring1Scratch.removeAll(keepingCapacity: true)
+            for r in vRing1[a] {
+                let ri = Int(r)
+                if exclStamp[ri] != stamp { exclStamp[ri] = stamp; ring1Scratch.append(ri) }
+            }
+            for r in vRing1[b] {
+                let ri = Int(r)
+                if exclStamp[ri] != stamp { exclStamp[ri] = stamp; ring1Scratch.append(ri) }
+            }
+
+            if !ring1Scratch.isEmpty {
+                let mx = 0.5 * (restPositions[a * 3] + restPositions[b * 3])
+                let my = 0.5 * (restPositions[a * 3 + 1] + restPositions[b * 3 + 1])
+                let mz = 0.5 * (restPositions[a * 3 + 2] + restPositions[b * 3 + 2])
+                var bestD0 = Float.greatestFiniteMagnitude, bestE0 = UInt32.max
+                var bestD1 = Float.greatestFiniteMagnitude, bestE1 = UInt32.max
+
+                // Walk 2-ring vertices (neighbors of 1-ring outside the excluded set) to find
+                // the two closest canonical (nne > e) non-1-ring edges in rest pose.
+                for rv in ring1Scratch {
+                    for v2u in vRing1[rv] {
+                        let v2 = Int(v2u)
+                        if exclStamp[v2] == stamp { continue }
+                        for nne in vEdges[v2] {
+                            let nni = Int(nne)
+                            if nni <= e || nne == bestE0 || nne == bestE1 { continue }
+                            let va = Int(edgeList[nni * 2]), vb = Int(edgeList[nni * 2 + 1])
+                            if exclStamp[va] == stamp || exclStamp[vb] == stamp { continue }
+                            let nmx = 0.5 * (restPositions[va * 3] + restPositions[vb * 3]) - mx
+                            let nmy = 0.5 * (restPositions[va * 3 + 1] + restPositions[vb * 3 + 1]) - my
+                            let nmz = 0.5 * (restPositions[va * 3 + 2] + restPositions[vb * 3 + 2]) - mz
+                            let d2 = nmx * nmx + nmy * nmy + nmz * nmz
+                            if d2 < bestD0 {
+                                bestD1 = bestD0; bestE1 = bestE0
+                                bestD0 = d2; bestE0 = nne
+                            } else if d2 < bestD1 {
+                                bestD1 = d2; bestE1 = nne
+                            }
+                        }
                     }
                 }
-            }
-            if adj.count > 1 && out < 8 {
-                let second = Int(adj[adj.count - 1])
-                let sa = Int(edgeList[second * 2]), sb = Int(edgeList[second * 2 + 1])
-                for nne in vEdges[sa] + vEdges[sb] {
-                    if Int(nne) != e && !adj.contains(nne) && out < 8 {
-                        eAdj8[e * 8 + out] = nne
-                        out += 1
-                        break
-                    }
-                }
+                // Always write to fixed slots 6..7 (ea1.zw in StKnn.metal), even on boundary edges.
+                eAdj8[e * 8 + 6] = bestE0
+                eAdj8[e * 8 + 7] = bestE1
             }
         }
         self.edgeAdj8 = eAdj8
