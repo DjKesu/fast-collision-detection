@@ -420,8 +420,8 @@ public final class FastCollisionEngine {
         bufEdgeAdj8   = Self.makeBuf(device, mesh.edgeAdj8)
         bufVertFace2  = Self.makeBuf(device, mesh.vertFace2)
 
-        // ST-kNN buffers (face-only spatial hash: cap at 64K buckets to stay L2-resident on 32K meshes)
-        var hb: UInt32 = 4096
+        // ST-kNN buffers (face-only spatial hash: keep 16K floor for wide-face filing and cap at 64K to keep the table L2-resident)
+        var hb: UInt32 = 16384
         while Int(hb) < max(f, e) && hb < 65536 { hb <<= 1 }
         self.hashBuckets = hb
 
@@ -439,19 +439,30 @@ public final class FastCollisionEngine {
         bufStDoHashFlag   = Self.makeZeroBuf(device, 16)
         bufStIndirectArgs = Self.makeBuf(device, Self.initialStIndirectArgs)
 
-        // Adaptive Morton re-indexing for spatially incoherent (ID-shuffled / unstructured) meshes.
-        // Coherent meshes (avg |u0 - u1| ~ O(sqrt(V))) reuse the input arrays directly with zero
-        // overhead; incoherent meshes (avg |u0 - u1| ~ O(V)) physically permute ST-kNN buffers
-        // (including StFaceGeo/StEdgeGeo and topology) into 30-bit Morton order for cache coalescing
-        // and 16-bit delta compression.
+        // Adaptive Morton re-indexing for spatially incoherent (ID-shuffled / unstructured)
+        // single-scale meshes. Coherent meshes (avg |u0 - u1| ~ O(sqrt(V))) reuse the input
+        // arrays directly with zero overhead; heterogeneous multi-scale meshes (a non-trivial
+        // fraction of edges > 2.5x avgEdgeLen) also skip remapping so long-edge faces remain
+        // distributed across SIMDgroups rather than clustering into contiguous warps.
+        let longEdgeThresh = mesh.avgEdgeLen * 2.5
+        let longEdgeThreshSq = longEdgeThresh * longEdgeThresh
+        let rp = mesh.restPositions
         var edgeSpanSum: Double = 0
+        var longEdgeCount = 0
         for i in 0..<e {
             let u0 = Int(mesh.edges[i * 2])
             let u1 = Int(mesh.edges[i * 2 + 1])
             edgeSpanSum += Double(abs(u0 - u1))
+            let dx = rp[u0 * 3] - rp[u1 * 3]
+            let dy = rp[u0 * 3 + 1] - rp[u1 * 3 + 1]
+            let dz = rp[u0 * 3 + 2] - rp[u1 * 3 + 2]
+            if dx * dx + dy * dy + dz * dz > longEdgeThreshSq {
+                longEdgeCount += 1
+            }
         }
         let avgEdgeSpan = e > 0 ? edgeSpanSum / Double(e) : 0.0
-        let incoherent = v >= 1024 && avgEdgeSpan > 4.0 * sqrt(Double(v))
+        let multiScale = e > 0 && longEdgeCount * 100 >= e
+        let incoherent = v >= 1024 && !multiScale && avgEdgeSpan > 4.0 * sqrt(Double(v))
         self.stRemap = incoherent
 
         let workVertAdj8: [UInt32]
@@ -478,7 +489,6 @@ public final class FastCollisionEngine {
             }
             var minX = Float.greatestFiniteMagnitude, minY = minX, minZ = minX
             var maxX = -Float.greatestFiniteMagnitude, maxY = maxX, maxZ = maxX
-            let rp = mesh.restPositions
             for i in 0..<v {
                 let x = rp[i * 3], y = rp[i * 3 + 1], z = rp[i * 3 + 2]
                 if x < minX { minX = x }; if x > maxX { maxX = x }
@@ -489,18 +499,20 @@ public final class FastCollisionEngine {
             let invY = 1.0 / max(maxY - minY, 1.0e-6)
             let invZ = 1.0 / max(maxZ - minZ, 1.0e-6)
 
-            var vKeys = [(UInt32, UInt32)]()
+            // Sort by (componentId, mortonCode) so disconnected components stay contiguous in memory.
+            var vKeys = [(UInt64, UInt32)]()
             vKeys.reserveCapacity(v)
             for i in 0..<v {
                 let code = morton3D((rp[i * 3] - minX) * invX, (rp[i * 3 + 1] - minY) * invY, (rp[i * 3 + 2] - minZ) * invZ)
-                vKeys.append((code, UInt32(i)))
+                let key = (UInt64(mesh.compIds[i]) << 32) | UInt64(code)
+                vKeys.append((key, UInt32(i)))
             }
             vKeys.sort { $0.0 < $1.0 }
             let vPerm = vKeys.map { $0.1 }
             var vInv = [UInt32](repeating: 0, count: v)
             for newId in 0..<v { vInv[Int(vPerm[newId])] = UInt32(newId) }
 
-            var fKeys = [(UInt32, UInt32)]()
+            var fKeys = [(UInt64, UInt32)]()
             fKeys.reserveCapacity(f)
             for i in 0..<f {
                 let a = Int(mesh.faces[i * 3]), b = Int(mesh.faces[i * 3 + 1]), c = Int(mesh.faces[i * 3 + 2])
@@ -508,14 +520,15 @@ public final class FastCollisionEngine {
                 let cy = (rp[a * 3 + 1] + rp[b * 3 + 1] + rp[c * 3 + 1]) * (1.0 / 3.0)
                 let cz = (rp[a * 3 + 2] + rp[b * 3 + 2] + rp[c * 3 + 2]) * (1.0 / 3.0)
                 let code = morton3D((cx - minX) * invX, (cy - minY) * invY, (cz - minZ) * invZ)
-                fKeys.append((code, UInt32(i)))
+                let key = (UInt64(mesh.compIds[a]) << 32) | UInt64(code)
+                fKeys.append((key, UInt32(i)))
             }
             fKeys.sort { $0.0 < $1.0 }
             let fPerm = fKeys.map { $0.1 }
             var fInv = [UInt32](repeating: 0, count: f)
             for newId in 0..<f { fInv[Int(fPerm[newId])] = UInt32(newId) }
 
-            var eKeys = [(UInt32, UInt32)]()
+            var eKeys = [(UInt64, UInt32)]()
             eKeys.reserveCapacity(e)
             for i in 0..<e {
                 let a = Int(mesh.edges[i * 2]), b = Int(mesh.edges[i * 2 + 1])
@@ -523,7 +536,8 @@ public final class FastCollisionEngine {
                 let my = 0.5 * (rp[a * 3 + 1] + rp[b * 3 + 1])
                 let mz = 0.5 * (rp[a * 3 + 2] + rp[b * 3 + 2])
                 let code = morton3D((mx - minX) * invX, (my - minY) * invY, (mz - minZ) * invZ)
-                eKeys.append((code, UInt32(i)))
+                let key = (UInt64(mesh.compIds[a]) << 32) | UInt64(code)
+                eKeys.append((key, UInt32(i)))
             }
             eKeys.sort { $0.0 < $1.0 }
             let ePerm = eKeys.map { $0.1 }
@@ -579,8 +593,8 @@ public final class FastCollisionEngine {
         }
 
         // Compact 16-bit delta-encoded topology tables: halves vertAdj8, vertGraph8, faceAdj4, and
-        // edgeAdj8 memory footprint (6.22 MB -> 3.11 MB on 32K) with bit-exact decoding (Int16.min
-        // encodes INVALID_ID). Automatically falls back to 32-bit tables if any offset exceeds +-32,767.
+        // edgeAdj8 memory footprint with bit-exact decoding (Int16.min encodes INVALID_ID).
+        // Automatically falls back to 32-bit tables if any offset exceeds +-32,767.
         func tryPackDelta16(_ src: [UInt32], count: Int, stride: Int) -> [Int16]? {
             var dst = [Int16](repeating: Int16.min, count: max(1, count * stride))
             for i in 0..<count {

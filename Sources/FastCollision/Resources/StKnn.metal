@@ -33,7 +33,7 @@ struct StMetalParams {
     float invCellSizeE;
     uint doHash;            // 0 = off-hash (check doHashFlag), 1 = hash (stride=1), 2 = hash + save prevPos (stride>1)
     uint edgeProbePhase;
-    uint cflSlot;           // Ping-pong CFL slot (detectCount & 1) avoiding a separate st_cfl_prepare kernel
+    uint cflSlot;           // Ping-pong CFL slot (detectCount & 1)
     uint clearTg;           // Indirect hash-clear threadgroups written by st_cfl_check on fast motion
     uint forgetBuild;       // Non-zero when hashStride drops to 0: clear CFL & last-build state
 };
@@ -194,7 +194,7 @@ kernel void st_patch_cull(
 
 // ---------- Kernel 0: Fused CFL Motion Check + Indirect-Args Write (+ Morton Pos Gather when kRemap) ----------
 // Ping-pong CFL protocol: current substep reads/writes `slot = u.cflSlot` while thread 0 clears
-// `next = 1 - slot` for the following substep, eliminating a dedicated st_cfl_prepare kernel and barrier.
+// `next = 1 - slot` for the following substep.
 kernel void st_cfl_check(
     constant StMetalParams& u [[buffer(0)]],
     device const float* pos [[buffer(1)]],

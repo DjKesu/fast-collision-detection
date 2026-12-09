@@ -25,6 +25,8 @@ struct StCudaParams {
     float queryRadius;
     float invHashCell;      // 1.0f / max(queryRadius * 0.75f + avgEdgeLen * 0.65f, avgEdgeLen)
     uint32_t doHash;        // 0 = off-hash (check doHashFlag), 1 = hash (stride=1), 2 = hash + save prevPos (stride>1)
+    uint32_t cflSlot;       // Ping-pong CFL slot (detectCount & 1)
+    uint32_t forgetBuild;   // Non-zero when hashStride drops to 0: clear CFL & last-build state
 };
 
 // Per-step packed geometry (mirrors StFaceGeo / StEdgeGeo in StKnn.metal). st_pack_insert_hash_kernel
@@ -87,6 +89,12 @@ __device__ __forceinline__ float3 readV3(const float* __restrict__ arr, uint32_t
     const uint32_t o = idx * 3u;
     return make_float3(__ldg(arr + o), __ldg(arr + o + 1u), __ldg(arr + o + 2u));
 }
+__device__ __forceinline__ void writeV3(float* __restrict__ arr, uint32_t idx, float3 p) {
+    const uint32_t o = idx * 3u;
+    arr[o] = p.x;
+    arr[o + 1u] = p.y;
+    arr[o + 2u] = p.z;
+}
 __device__ __forceinline__ float clamp01(float x) {
     return fminf(1.0f, fmaxf(0.0f, x));
 }
@@ -136,17 +144,22 @@ __device__ __forceinline__ void warpReserveSlots(
 cudaError_t launchStKnn(
     const StCudaParams& params,
     bool cflCheck,
+    bool remap,
+    bool compactTopo,
     const float* d_pos,
+    float* d_stPos,
+    const uint32_t* d_vertPerm,
+    const uint32_t* d_facePerm,
+    const uint32_t* d_edgePerm,
     float4* d_stPrevPos4,
-    uint32_t* d_stCflFlag,
     uint32_t* d_stDoHashFlag,
     const uint32_t* d_faces,
     const uint32_t* d_edges,
-    const uint32_t* d_vertGraph8,
-    const uint4* d_vertAdj8,
-    const uint32_t* d_faceAdj4,
+    const void* d_vertGraph8,
+    const void* d_vertAdj8,
+    const void* d_faceAdj4,
     const uint32_t* d_faceEdges,
-    const uint32_t* d_edgeAdj8,
+    const void* d_edgeAdj8,
     const uint32_t* d_vertFace2,
     uint32_t* d_faceHashCount,
     uint32_t* d_faceHashSlots,

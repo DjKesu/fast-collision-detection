@@ -7,7 +7,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <numeric>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -120,8 +123,24 @@ public:
     uint32_t* d_eeRevA = nullptr;
     uint32_t* d_eeRevB = nullptr;
     float4*   d_stPrevPos4 = nullptr;
-    uint32_t* d_stCflFlag = nullptr;
+    // [0..1] ping-pong CFL refresh flags (indexed by cflSlot), [2] last build step, [3] last build 1/cell bits.
     uint32_t* d_stDoHashFlag = nullptr;
+    bool      stHashStateMayBeSet = false;
+    bool      stRemap = false;               // True when ST-kNN buffers are physically Morton-reindexed
+    bool      stCompactTopo = false;         // True when ST-kNN adjacency/graph tables use int16_t signed deltas
+    float*    d_stPos = nullptr;             // Non-null only when stRemap == true (Morton-gathered positions)
+    uint32_t* d_stVertPerm = nullptr;        // Non-null only when stRemap == true (mortonV -> externalV)
+    uint32_t* d_stFacePerm = nullptr;        // Non-null only when stRemap == true (mortonF -> externalF)
+    uint32_t* d_stEdgePerm = nullptr;        // Non-null only when stRemap == true (mortonE -> externalE)
+    // ST-kNN topology pointers (alias static mesh buffers when not remapped/compressed; freed only if distinct).
+    uint32_t* d_stFaces = nullptr;
+    uint32_t* d_stEdges = nullptr;
+    uint32_t* d_stFaceEdges = nullptr;
+    uint32_t* d_stVertFace2 = nullptr;
+    void*     d_stVertAdj8 = nullptr;
+    void*     d_stVertGraph8 = nullptr;
+    void*     d_stFaceAdj4 = nullptr;
+    void*     d_stEdgeAdj8 = nullptr;
 
     // BVH8 state buffers
     Bvh8CudaParams bvh8FaceU{};
@@ -220,9 +239,9 @@ public:
         }
         d_vertAdj8 = uploadDevice(vertAdj4);
 
-        // ST-kNN buffers
+        // ST-kNN buffers (face-only spatial hash: keep 16K floor for wide-face filing and cap at 64K to keep the table L2-resident)
         uint32_t hb = 16384u;
-        while (hb < std::max(f, e) && hb < 131072u) hb <<= 1u;
+        while (hb < std::max(f, e) && hb < 65536u) hb <<= 1u;
         hashBuckets = hb;
 
         d_faceHashCount = allocZeroDevice<uint32_t>(hb);
@@ -240,9 +259,193 @@ public:
         d_eeRevA        = allocDevice<uint32_t>(std::max<size_t>(1, static_cast<size_t>(e) * 4u));
         d_eeRevB        = allocDevice<uint32_t>(std::max<size_t>(1, static_cast<size_t>(e) * 4u));
         d_stPrevPos4    = allocZeroDevice<float4>(std::max<uint32_t>(1u, v));
-        d_stCflFlag     = allocZeroDevice<uint32_t>(1);
-        // [0] CFL refresh flag, [1] step of the last hash build, [2] that build's 1/cell (bits).
+        // [0..1] ping-pong CFL refresh flags (indexed by cflSlot), [2] last build step, [3] last build 1/cell bits.
         d_stDoHashFlag  = allocZeroDevice<uint32_t>(4);
+
+        // Adaptive 30-bit Morton re-indexing for spatially incoherent (ID-shuffled / unstructured)
+        // single-scale meshes. Coherent meshes reuse input arrays directly with zero overhead;
+        // heterogeneous multi-scale meshes (a non-trivial fraction of edges > 2.5x avgEdgeLen)
+        // also skip remapping so long-edge faces remain distributed across warps rather than clustering.
+        const float longEdgeThresh = mesh.avgEdgeLen * 2.5f;
+        const float longEdgeThreshSq = longEdgeThresh * longEdgeThresh;
+        const auto& rp = mesh.restPositions;
+        double edgeSpanSum = 0.0;
+        uint32_t longEdgeCount = 0u;
+        for (uint32_t i = 0; i < e; ++i) {
+            const uint32_t a = mesh.edges[i * 2u];
+            const uint32_t b = mesh.edges[i * 2u + 1u];
+            edgeSpanSum += static_cast<double>(std::llabs(static_cast<int64_t>(a) - static_cast<int64_t>(b)));
+            const float dx = rp[a * 3u] - rp[b * 3u];
+            const float dy = rp[a * 3u + 1u] - rp[b * 3u + 1u];
+            const float dz = rp[a * 3u + 2u] - rp[b * 3u + 2u];
+            if (dx * dx + dy * dy + dz * dz > longEdgeThreshSq) {
+                ++longEdgeCount;
+            }
+        }
+        const double avgEdgeSpan = (e > 0u) ? (edgeSpanSum / static_cast<double>(e)) : 0.0;
+        const bool multiScale = (e > 0u) && (static_cast<uint64_t>(longEdgeCount) * 100ull >= static_cast<uint64_t>(e));
+        const bool incoherent = (v >= 1024u) && !multiScale && (avgEdgeSpan > 4.0 * std::sqrt(static_cast<double>(v)));
+        stRemap = incoherent;
+
+        std::vector<uint32_t> remappedVertAdj8;
+        std::vector<uint32_t> remappedVertGraph8;
+        std::vector<uint32_t> remappedFaceAdj4;
+        std::vector<uint32_t> remappedEdgeAdj8;
+        const std::vector<uint32_t>* workVertAdj8   = &mesh.vertAdj8;
+        const std::vector<uint32_t>* workVertGraph8 = &mesh.vertGraph8;
+        const std::vector<uint32_t>* workFaceAdj4   = &mesh.faceAdj4;
+        const std::vector<uint32_t>* workEdgeAdj8   = &mesh.edgeAdj8;
+
+        if (incoherent) {
+            auto expandBits = [](uint32_t x0) -> uint32_t {
+                uint32_t x = x0 & 0x3FFu;
+                x = (x | (x << 16u)) & 0x030000FFu;
+                x = (x | (x << 8u))  & 0x0300F00Fu;
+                x = (x | (x << 4u))  & 0x030C30C3u;
+                x = (x | (x << 2u))  & 0x09249249u;
+                return x;
+            };
+            auto morton3D = [&](float x, float y, float z) -> uint32_t {
+                const uint32_t ix = static_cast<uint32_t>(std::min(std::max(x * 1023.0f, 0.0f), 1023.0f));
+                const uint32_t iy = static_cast<uint32_t>(std::min(std::max(y * 1023.0f, 0.0f), 1023.0f));
+                const uint32_t iz = static_cast<uint32_t>(std::min(std::max(z * 1023.0f, 0.0f), 1023.0f));
+                return (expandBits(ix) << 2u) | (expandBits(iy) << 1u) | expandBits(iz);
+            };
+            float minX = std::numeric_limits<float>::max(), minY = minX, minZ = minX;
+            float maxX = -std::numeric_limits<float>::max(), maxY = maxX, maxZ = maxX;
+            for (uint32_t i = 0; i < v; ++i) {
+                const float x = rp[i * 3u], y = rp[i * 3u + 1u], z = rp[i * 3u + 2u];
+                if (x < minX) minX = x; if (x > maxX) maxX = x;
+                if (y < minY) minY = y; if (y > maxY) maxY = y;
+                if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+            }
+            const float invX = 1.0f / std::max(maxX - minX, 1.0e-6f);
+            const float invY = 1.0f / std::max(maxY - minY, 1.0e-6f);
+            const float invZ = 1.0f / std::max(maxZ - minZ, 1.0e-6f);
+
+            // Sort by (componentId, mortonCode) so disconnected components stay contiguous in memory.
+            std::vector<std::pair<uint64_t, uint32_t>> vKeys(v);
+            for (uint32_t i = 0; i < v; ++i) {
+                const uint32_t code = morton3D((rp[i * 3u] - minX) * invX, (rp[i * 3u + 1u] - minY) * invY, (rp[i * 3u + 2u] - minZ) * invZ);
+                vKeys[i] = { (static_cast<uint64_t>(mesh.compIds[i]) << 32u) | code, i };
+            }
+            std::stable_sort(vKeys.begin(), vKeys.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<uint32_t> vPerm(v), vInv(v);
+            for (uint32_t newId = 0; newId < v; ++newId) {
+                vPerm[newId] = vKeys[newId].second;
+                vInv[vPerm[newId]] = newId;
+            }
+
+            std::vector<std::pair<uint64_t, uint32_t>> fKeys(f);
+            for (uint32_t i = 0; i < f; ++i) {
+                const uint32_t a = mesh.faces[i * 3u], b = mesh.faces[i * 3u + 1u], c = mesh.faces[i * 3u + 2u];
+                const float cx = (rp[a * 3u] + rp[b * 3u] + rp[c * 3u]) * (1.0f / 3.0f);
+                const float cy = (rp[a * 3u + 1u] + rp[b * 3u + 1u] + rp[c * 3u + 1u]) * (1.0f / 3.0f);
+                const float cz = (rp[a * 3u + 2u] + rp[b * 3u + 2u] + rp[c * 3u + 2u]) * (1.0f / 3.0f);
+                const uint32_t code = morton3D((cx - minX) * invX, (cy - minY) * invY, (cz - minZ) * invZ);
+                fKeys[i] = { (static_cast<uint64_t>(mesh.compIds[a]) << 32u) | code, i };
+            }
+            std::stable_sort(fKeys.begin(), fKeys.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<uint32_t> fPerm(f), fInv(f);
+            for (uint32_t newId = 0; newId < f; ++newId) {
+                fPerm[newId] = fKeys[newId].second;
+                fInv[fPerm[newId]] = newId;
+            }
+
+            std::vector<std::pair<uint64_t, uint32_t>> eKeys(e);
+            for (uint32_t i = 0; i < e; ++i) {
+                const uint32_t a = mesh.edges[i * 2u], b = mesh.edges[i * 2u + 1u];
+                const float mx = 0.5f * (rp[a * 3u] + rp[b * 3u]);
+                const float my = 0.5f * (rp[a * 3u + 1u] + rp[b * 3u + 1u]);
+                const float mz = 0.5f * (rp[a * 3u + 2u] + rp[b * 3u + 2u]);
+                const uint32_t code = morton3D((mx - minX) * invX, (my - minY) * invY, (mz - minZ) * invZ);
+                eKeys[i] = { (static_cast<uint64_t>(mesh.compIds[a]) << 32u) | code, i };
+            }
+            std::stable_sort(eKeys.begin(), eKeys.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<uint32_t> ePerm(e), eInv(e);
+            for (uint32_t newId = 0; newId < e; ++newId) {
+                ePerm[newId] = eKeys[newId].second;
+                eInv[ePerm[newId]] = newId;
+            }
+
+            auto remapTable = [](const std::vector<uint32_t>& src, const std::vector<uint32_t>& perm,
+                                 const std::vector<uint32_t>& valInv, size_t stride) -> std::vector<uint32_t> {
+                const size_t n = perm.size();
+                std::vector<uint32_t> dst(n * stride, INVALID_ID);
+                for (size_t newI = 0; newI < n; ++newI) {
+                    const size_t sBase = static_cast<size_t>(perm[newI]) * stride;
+                    const size_t dBase = newI * stride;
+                    for (size_t k = 0; k < stride; ++k) {
+                        const uint32_t val = src[sBase + k];
+                        if (val != INVALID_ID) dst[dBase + k] = valInv[val];
+                    }
+                }
+                return dst;
+            };
+
+            const auto mFaces     = remapTable(mesh.faces,      fPerm, vInv, 3);
+            const auto mEdges     = remapTable(mesh.edges,      ePerm, vInv, 2);
+            const auto mFaceEdges = remapTable(mesh.faceEdges,  fPerm, eInv, 3);
+            const auto mVertFace2 = remapTable(mesh.vertFace2,  vPerm, fInv, 2);
+            remappedVertAdj8      = remapTable(mesh.vertAdj8,   vPerm, vInv, 8);
+            remappedVertGraph8    = remapTable(mesh.vertGraph8, vPerm, vInv, 8);
+            remappedFaceAdj4      = remapTable(mesh.faceAdj4,   fPerm, fInv, 4);
+            remappedEdgeAdj8      = remapTable(mesh.edgeAdj8,   ePerm, eInv, 8);
+            workVertAdj8          = &remappedVertAdj8;
+            workVertGraph8        = &remappedVertGraph8;
+            workFaceAdj4          = &remappedFaceAdj4;
+            workEdgeAdj8          = &remappedEdgeAdj8;
+
+            d_stPos       = allocZeroDevice<float>(std::max<size_t>(1, static_cast<size_t>(v) * 3u));
+            d_stVertPerm  = uploadDevice(vPerm);
+            d_stFacePerm  = uploadDevice(fPerm);
+            d_stEdgePerm  = uploadDevice(ePerm);
+            d_stFaces     = uploadDevice(mFaces);
+            d_stEdges     = uploadDevice(mEdges);
+            d_stFaceEdges = uploadDevice(mFaceEdges);
+            d_stVertFace2 = uploadDevice(mVertFace2);
+        } else {
+            d_stFaces     = d_faces;
+            d_stEdges     = d_edges;
+            d_stFaceEdges = d_faceEdges;
+            d_stVertFace2 = d_vertFace2;
+        }
+
+        // Compact 16-bit delta-encoded topology tables: halves vertAdj8, vertGraph8, faceAdj4, and
+        // edgeAdj8 memory footprint with bit-exact decoding (INT16_MIN sentinel for INVALID_ID);
+        // automatic 32-bit fallback if any delta exceeds +-32,767.
+        auto tryPackDelta16 = [](const std::vector<uint32_t>& src, uint32_t count, size_t stride,
+                                 std::vector<int16_t>& dst) -> bool {
+            dst.assign(std::max<size_t>(1, static_cast<size_t>(count) * stride), static_cast<int16_t>(-32768));
+            for (uint32_t i = 0; i < count; ++i) {
+                const size_t base = static_cast<size_t>(i) * stride;
+                for (size_t k = 0; k < stride; ++k) {
+                    const uint32_t val = src[base + k];
+                    if (val == INVALID_ID) continue;
+                    const int64_t diff = static_cast<int64_t>(val) - static_cast<int64_t>(i);
+                    if (diff < -32767 || diff > 32767) return false;
+                    dst[base + k] = static_cast<int16_t>(diff);
+                }
+            }
+            return true;
+        };
+        std::vector<int16_t> va16, vg16, fa16, ea16;
+        if (tryPackDelta16(*workVertAdj8, v, 8, va16) &&
+            tryPackDelta16(*workVertGraph8, v, 8, vg16) &&
+            tryPackDelta16(*workFaceAdj4, f, 4, fa16) &&
+            tryPackDelta16(*workEdgeAdj8, e, 8, ea16)) {
+            stCompactTopo  = true;
+            d_stVertAdj8   = uploadDevice(va16);
+            d_stVertGraph8 = uploadDevice(vg16);
+            d_stFaceAdj4   = uploadDevice(fa16);
+            d_stEdgeAdj8   = uploadDevice(ea16);
+        } else {
+            stCompactTopo  = false;
+            d_stVertAdj8   = incoherent ? static_cast<void*>(uploadDevice(*workVertAdj8))   : static_cast<void*>(d_vertAdj8);
+            d_stVertGraph8 = incoherent ? static_cast<void*>(uploadDevice(*workVertGraph8)) : static_cast<void*>(d_vertGraph8);
+            d_stFaceAdj4   = incoherent ? static_cast<void*>(uploadDevice(*workFaceAdj4))   : static_cast<void*>(d_faceAdj4);
+            d_stEdgeAdj8   = incoherent ? static_cast<void*>(uploadDevice(*workEdgeAdj8))   : static_cast<void*>(d_edgeAdj8);
+        }
 
         // BVH8 layout + component-aware spatial-median ordering
         uint32_t fTotalNodes = 1u, eTotalNodes = 1u;
@@ -389,7 +592,10 @@ public:
             !d_stFaceGeo || !d_stEdgeGeo ||
             !d_vtCandA || !d_vtCandB || !d_eeCandA || !d_eeCandB ||
             !d_vtRevA || !d_vtRevB || !d_eeRevA || !d_eeRevB ||
-            !d_stPrevPos4 || !d_stCflFlag || !d_stDoHashFlag ||
+            !d_stPrevPos4 || !d_stDoHashFlag ||
+            !d_stFaces || !d_stEdges || !d_stFaceEdges || !d_stVertFace2 ||
+            !d_stVertAdj8 || !d_stVertGraph8 || !d_stFaceAdj4 || !d_stEdgeAdj8 ||
+            (stRemap && (!d_stPos || !d_stVertPerm || !d_stFacePerm || !d_stEdgePerm)) ||
             !d_bvh8FaceVerts || !d_bvh8EdgeVerts || !d_bvh8VertOrder ||
             !d_bvh8FaceNodes || !d_bvh8EdgeNodes ||
             !d_bvh8Pos4A || !d_bvh8Pos4B || !d_bvh8PredPos4 || !d_bvh8FastFlag ||
@@ -435,8 +641,19 @@ public:
         cudaFree(d_eeRevA);
         cudaFree(d_eeRevB);
         cudaFree(d_stPrevPos4);
-        cudaFree(d_stCflFlag);
         cudaFree(d_stDoHashFlag);
+        cudaFree(d_stPos);
+        cudaFree(d_stVertPerm);
+        cudaFree(d_stFacePerm);
+        cudaFree(d_stEdgePerm);
+        if (d_stFaces && d_stFaces != d_faces) cudaFree(d_stFaces);
+        if (d_stEdges && d_stEdges != d_edges) cudaFree(d_stEdges);
+        if (d_stFaceEdges && d_stFaceEdges != d_faceEdges) cudaFree(d_stFaceEdges);
+        if (d_stVertFace2 && d_stVertFace2 != d_vertFace2) cudaFree(d_stVertFace2);
+        if (d_stVertAdj8 && d_stVertAdj8 != static_cast<void*>(d_vertAdj8)) cudaFree(d_stVertAdj8);
+        if (d_stVertGraph8 && d_stVertGraph8 != static_cast<void*>(d_vertGraph8)) cudaFree(d_stVertGraph8);
+        if (d_stFaceAdj4 && d_stFaceAdj4 != static_cast<void*>(d_faceAdj4)) cudaFree(d_stFaceAdj4);
+        if (d_stEdgeAdj8 && d_stEdgeAdj8 != static_cast<void*>(d_edgeAdj8)) cudaFree(d_stEdgeAdj8);
         cudaFree(d_bvh8FaceVerts);
         cudaFree(d_bvh8EdgeVerts);
         cudaFree(d_bvh8EdgeChildMaxIDs);
@@ -491,8 +708,8 @@ public:
         cudaMemsetAsync(d_eeRevB, 0xFF, eeBytes, stream);
         cudaMemsetAsync(d_standaloneCounters, 0, 2 * sizeof(uint32_t), stream);
         cudaMemsetAsync(d_bvh8FastFlag, 0, sizeof(uint32_t), stream);
-        cudaMemsetAsync(d_stCflFlag, 0, sizeof(uint32_t), stream);
         cudaMemsetAsync(d_stDoHashFlag, 0, 4 * sizeof(uint32_t), stream);
+        stHashStateMayBeSet = false;
         cudaStreamSynchronize(stream);
         h_pinnedCounters[0] = 0u;
         h_pinnedCounters[1] = 0u;
@@ -612,18 +829,25 @@ public:
         const bool cflCheck = (doHash == 0u) && (config.hash_stride > 1u) && (curDetect > 0u);
 
         StCudaParams stU{};
-        stU.vertexCount = mesh.vertexCount;
-        stU.faceCount   = mesh.faceCount;
-        stU.edgeCount   = mesh.edgeCount;
-        stU.maxVtPairs  = maxVt;
-        stU.maxEePairs  = maxEe;
-        stU.hashBuckets = hashBuckets;
-        stU.hashMask    = hashBuckets - 1u;
-        stU.detectCount = curDetect;
+        stU.vertexCount    = mesh.vertexCount;
+        stU.faceCount      = mesh.faceCount;
+        stU.edgeCount      = mesh.edgeCount;
+        stU.maxVtPairs     = maxVt;
+        stU.maxEePairs     = maxEe;
+        stU.hashBuckets    = hashBuckets;
+        stU.hashMask       = hashBuckets - 1u;
+        stU.detectCount    = curDetect;
         stU.edgeProbePhase = curDetect;
-        stU.queryRadius = qR;
-        stU.invHashCell = 1.0f / fmaxf(qR * 0.75f + mesh.avgEdgeLen * 0.65f, mesh.avgEdgeLen);
-        stU.doHash      = doHash;
+        stU.queryRadius    = qR;
+        stU.invHashCell    = 1.0f / fmaxf(qR * 0.75f + mesh.avgEdgeLen * 0.65f, mesh.avgEdgeLen);
+        stU.doHash         = doHash;
+        stU.cflSlot        = curDetect & 1u;
+        stU.forgetBuild    = (doHash == 0u && !cflCheck && stHashStateMayBeSet) ? 1u : 0u;
+        if (doHash != 0u || cflCheck) {
+            stHashStateMayBeSet = true;
+        } else {
+            stHashStateMayBeSet = false;
+        }
 
         const bool ping = (curDetect & 1u) == 0u;
         const uint32_t* vtIn     = ping ? d_vtCandA : d_vtCandB;
@@ -636,10 +860,11 @@ public:
         uint32_t*       eeRevOut = ping ? d_eeRevB : d_eeRevA;
 
         const cudaError_t err = launchStKnn(
-            stU, cflCheck,
-            d_pos, d_stPrevPos4, d_stCflFlag, d_stDoHashFlag,
-            d_faces, d_edges,
-            d_vertGraph8, d_vertAdj8, d_faceAdj4, d_faceEdges, d_edgeAdj8, d_vertFace2,
+            stU, cflCheck, stRemap, stCompactTopo,
+            d_pos, d_stPos, d_stVertPerm, d_stFacePerm, d_stEdgePerm,
+            d_stPrevPos4, d_stDoHashFlag,
+            d_stFaces, d_stEdges,
+            d_stVertGraph8, d_stVertAdj8, d_stFaceAdj4, d_stFaceEdges, d_stEdgeAdj8, d_stVertFace2,
             d_faceHashCount, d_faceHashSlots,
             d_stFaceGeo, d_stEdgeGeo,
             vtIn, vtOut, eeIn, eeOut,
