@@ -175,8 +175,10 @@ __global__ void st_pack_insert_hash_kernel(
         }
         base = __shfl_sync(0xFFFFFFFFu, base, firstLane);
         if (isLong) {
-            const uint32_t off = __popc(longMask & ((1u << lane) - 1u));
-            longEdgeQueue[base + off] = gid;
+            const uint32_t qIdx = base + __popc(longMask & ((1u << lane) - 1u));
+            if (qIdx < u.edgeCount) {
+                longEdgeQueue[qIdx] = gid;
+            }
         }
     }
 
@@ -1177,7 +1179,7 @@ __global__ void __launch_bounds__(128) st_prop_ee_long_kernel(
     uint32_t* __restrict__ longState,
     const uint32_t* __restrict__ longEdgeQueue
 ) {
-    const uint32_t totalLong = longState[0];
+    const uint32_t totalLong = min(longState[0], u.edgeCount);
     if (totalLong == 0u) return;
 
     const uint32_t lane = threadIdx.x & 31u;

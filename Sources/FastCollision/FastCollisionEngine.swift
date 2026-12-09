@@ -211,6 +211,7 @@ public final class FastCollisionEngine {
     private let bufStandaloneCounters: MTLBuffer
 
     public private(set) var stepCounter: UInt32 = 0
+    private var stDetectCount: UInt32 = 0
     private var bvhDetectCount: UInt32 = 0
     private var lastBvhDetectStep: UInt32 = 0
 
@@ -682,6 +683,7 @@ public final class FastCollisionEngine {
         stHashStateMayBeSet = false
         meshletKnn?.reset()
         stepCounter = 0
+        stDetectCount = 0
         bvhDetectCount = 0
     }
 
@@ -1021,10 +1023,11 @@ public final class FastCollisionEngine {
         }
 
         // --- ST-kNN (Spatio-Temporal k-NN Graph-JFA + Rotating Lossy Hash Sampler) ---
+        stepCounter &+= 1
         var pingIdx: UInt32 = 0
         var cflCheckInt: Int32 = 0
         fcd_core_prepare_st_step(
-            &stepCounter, UInt32(max(0, config.hashStride)),
+            &stDetectCount, UInt32(max(0, config.hashStride)),
             UInt32(v), UInt32(f), UInt32(e), hashBuckets,
             qR, mesh.avgEdgeLen, maxVt, maxEe,
             &stU, &pingIdx, &cflCheckInt
@@ -1081,7 +1084,7 @@ public final class FastCollisionEngine {
                 enc.setBuffer(stPos, offset: 0, index: 6)
                 enc.setBuffer(vertPerm, offset: 0, index: 7)
             }
-            enc.dispatchThreadgroups(MTLSize(width: (v + 255) / 256, height: 1, depth: 1),
+            enc.dispatchThreadgroups(MTLSize(width: max(1, (v + 255) / 256), height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.memoryBarrier(scope: .buffers)
             stHashStateMayBeSet = true

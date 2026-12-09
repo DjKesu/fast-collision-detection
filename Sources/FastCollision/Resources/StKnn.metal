@@ -68,6 +68,7 @@ kernel void st_cfl_check(
         atomic_store_explicit(&pairCounts[1], 0u, memory_order_relaxed);
         atomic_store_explicit(&doHashFlag[next], 0u, memory_order_relaxed);
         atomic_store_explicit(&indirectArgs[next * 4u], 0u, memory_order_relaxed);
+        atomic_store_explicit(&indirectArgs[(2u + slot) * 4u], 0u, memory_order_relaxed);
         atomic_store_explicit(&indirectArgs[(2u + next) * 4u], 0u, memory_order_relaxed);
     }
     bool moved = false;
@@ -107,6 +108,7 @@ kernel void st_clear_hash(
         atomic_store_explicit(&pairCounts[1], 0u, memory_order_relaxed);
         atomic_store_explicit(&doHashFlag[next], 0u, memory_order_relaxed);
         atomic_store_explicit(&indirectArgs[next * 4u], 0u, memory_order_relaxed);
+        atomic_store_explicit(&indirectArgs[(2u + slot) * 4u], 0u, memory_order_relaxed);
         atomic_store_explicit(&indirectArgs[(2u + next) * 4u], 0u, memory_order_relaxed);
         if (forgetBuild != 0u) {
             atomic_store_explicit(&doHashFlag[slot], 0u, memory_order_relaxed);
@@ -193,8 +195,10 @@ kernel void st_pack_insert_hash(
         }
         base = simd_broadcast_first(base);
         if (isLong) {
-            uint ofs = popcount(mask & ((1u << lane) - 1u));
-            longEdgeQueue[base + ofs] = gid;
+            uint qIdx = base + popcount(mask & ((1u << lane) - 1u));
+            if (qIdx < u.edgeCount) {
+                longEdgeQueue[qIdx] = gid;
+            }
         }
     }
 
@@ -804,6 +808,7 @@ kernel void st_prop_ee_long(
     uint tgId [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    if (tgId >= u.edgeCount) return;
     uint e = longEdgeQueue[tgId];
     uint extE = kRemap ? edgePerm[e] : e;
     uint effDoHash = kAlwaysHash ? 1u : doHashFlag[u.detectCount & 1u];
