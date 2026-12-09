@@ -26,12 +26,22 @@ final class CollisionPipelines {
     /// BVH8 specialisation: Top-K per query, and whether the refit writes extrapolated positions.
     let topK: Int
     let swept: Bool
+    // ST-kNN pipelines specialized via Metal function_constants (0: kAlwaysHash, 1: kRemap, 2: kCompactTopo)
+    // so hot propagation kernels dead-strip unused hash/remap/delta-16 branches at compile time.
     let psoStCflCheck: MTLComputePipelineState
-    let psoStCflPrepare: MTLComputePipelineState
+    let psoStCflCheckRemap: MTLComputePipelineState
     let psoStClear: MTLComputePipelineState
+    let psoStClearRemap: MTLComputePipelineState
     let psoStPackInsert: MTLComputePipelineState
-    let psoStVt: MTLComputePipelineState
-    let psoStEe: MTLComputePipelineState
+    private let psoStVtTable: [MTLComputePipelineState]
+    private let psoStEeTable: [MTLComputePipelineState]
+
+    func psoStVt(doHash: Bool, remap: Bool, compact: Bool) -> MTLComputePipelineState {
+        psoStVtTable[(doHash ? 4 : 0) | (remap ? 2 : 0) | (compact ? 1 : 0)]
+    }
+    func psoStEe(doHash: Bool, remap: Bool, compact: Bool) -> MTLComputePipelineState {
+        psoStEeTable[(doHash ? 4 : 0) | (remap ? 2 : 0) | (compact ? 1 : 0)]
+    }
     let psoBvh8RefitBothBottom: MTLComputePipelineState
     let psoBvh8RefitBothUpper: MTLComputePipelineState
     let psoBvh8QueryBoth: MTLComputePipelineState
@@ -70,12 +80,49 @@ final class CollisionPipelines {
         let bvhLib = try device.makeLibrary(source: bvhSrc, options: bvhOpts)
         let gridLib = try device.makeLibrary(source: gridSrc, options: opts)
 
-        psoStCflCheck   = try device.makeComputePipelineState(function: stLib.makeFunction(name: "st_cfl_check")!)
-        psoStCflPrepare = try device.makeComputePipelineState(function: stLib.makeFunction(name: "st_cfl_prepare")!)
-        psoStClear      = try device.makeComputePipelineState(function: stLib.makeFunction(name: "st_clear_hash")!)
-        psoStPackInsert = try device.makeComputePipelineState(function: stLib.makeFunction(name: "st_pack_insert_hash")!)
-        psoStVt         = try device.makeComputePipelineState(function: stLib.makeFunction(name: "st_prop_vt")!)
-        psoStEe         = try device.makeComputePipelineState(function: stLib.makeFunction(name: "st_prop_ee")!)
+        // Metal function_constant indices shared with StKnn.metal
+        let stConstAlwaysHash  = 0
+        let stConstRemap       = 1
+        let stConstCompactTopo = 2
+
+        func makeStRemap(_ name: String, remap: Bool) throws -> MTLComputePipelineState {
+            let fc = MTLFunctionConstantValues()
+            var rm = remap
+            fc.setConstantValue(&rm, type: .bool, index: stConstRemap)
+            let fn = try stLib.makeFunction(name: name, constantValues: fc)
+            return try device.makeComputePipelineState(function: fn)
+        }
+        func makeStSpecialized(_ name: String, doHash: Bool, remap: Bool, compactTopo: Bool) throws -> MTLComputePipelineState {
+            let fc = MTLFunctionConstantValues()
+            var dh = doHash
+            var rm = remap
+            var ct = compactTopo
+            fc.setConstantValue(&dh, type: .bool, index: stConstAlwaysHash)
+            fc.setConstantValue(&rm, type: .bool, index: stConstRemap)
+            fc.setConstantValue(&ct, type: .bool, index: stConstCompactTopo)
+            let fn = try stLib.makeFunction(name: name, constantValues: fc)
+            return try device.makeComputePipelineState(function: fn)
+        }
+
+        psoStCflCheck      = try makeStRemap("st_cfl_check", remap: false)
+        psoStCflCheckRemap = try makeStRemap("st_cfl_check", remap: true)
+        psoStClear         = try makeStRemap("st_clear_hash", remap: false)
+        psoStClearRemap    = try makeStRemap("st_clear_hash", remap: true)
+        psoStPackInsert    = try device.makeComputePipelineState(function: stLib.makeFunction(name: "st_pack_insert_hash")!)
+
+        var vtArr = [MTLComputePipelineState]()
+        var eeArr = [MTLComputePipelineState]()
+        vtArr.reserveCapacity(8)
+        eeArr.reserveCapacity(8)
+        for idx in 0..<8 {
+            let dh = (idx & 4) != 0
+            let rm = (idx & 2) != 0
+            let ct = (idx & 1) != 0
+            vtArr.append(try makeStSpecialized("st_prop_vt", doHash: dh, remap: rm, compactTopo: ct))
+            eeArr.append(try makeStSpecialized("st_prop_ee", doHash: dh, remap: rm, compactTopo: ct))
+        }
+        psoStVtTable = vtArr
+        psoStEeTable = eeArr
 
         psoBvh8RefitBothBottom   = try device.makeComputePipelineState(function: bvhLib.makeFunction(name: "bvh8_refit_both_bottom")!)
         psoBvh8RefitBothUpper    = try device.makeComputePipelineState(function: bvhLib.makeFunction(name: "bvh8_refit_both_upper")!)
